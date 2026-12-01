@@ -158,6 +158,7 @@ import * as TriageService from "./triage/TriageService.ts";
 import * as TextGenerators from "./textGeneration/TextGenerators.ts";
 import * as WorkspacePaths from "./workspace/WorkspacePaths.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
+import { ThreadLockServiceLive } from "./orchestration-v2/ThreadLockService.ts";
 import * as SecretCheck from "./secrets/SecretCheck.ts";
 import * as ServerConfigModule from "./config.ts";
 import * as Keybindings from "./keybindings.ts";
@@ -918,6 +919,66 @@ const layerConfigSources = Layer.mergeAll(
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 
+const layerSocketTestServices = (subject: string) =>
+  Layer.mergeAll(
+    layerUnusedConfigRpcServices,
+    Layer.mock(ServerBrowser.ServerBrowser)({
+      profileReporter: Effect.succeed(() => Effect.void),
+    }),
+    Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+      authenticateWebSocketUpgrade: () =>
+        Effect.succeed({
+          sessionId: AuthSessionId.make("compression-test"),
+          subject,
+          method: "bearer-access-token",
+          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+        }),
+    }),
+    Layer.mock(SessionStore.SessionStore)({
+      cookieName: "compression-test",
+      legacyCookieName: undefined,
+      recordClientConnection: () => Effect.void,
+      markConnected: () => Effect.void,
+      markDisconnected: () => Effect.void,
+      awaitInvalidation: () => Effect.never,
+    }),
+    Layer.mock(AnalyticsService.AnalyticsService)({
+      recordOwners: () => Effect.void,
+      record: () => Effect.void,
+    }),
+    Layer.succeed(HostedPreviewBrowser, { enabled: false, controller: null }),
+    Layer.mock(UserAuth)({
+      cookieName: "test-user",
+      stateCookieName: "test-state",
+      stateCookiePath: "/",
+      profileRequiredForBrowserSessions: false,
+      getEnvironmentSessionUser: () => Effect.succeed(null),
+    }),
+    Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+      namedProjectsRoot: process.cwd(),
+    }),
+    Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+    Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+    Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+    Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+    Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+    Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+    Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+    Layer.mock(VcsProcess.VcsProcess)({
+      run: (input) =>
+        Effect.fail(
+          new VcsProcessSpawnError({
+            operation: input.operation,
+            command: input.command,
+            cwd: input.cwd,
+            cause: "No VCS commands in the compression fixture",
+          }),
+        ),
+    }),
+    ProviderInstallationGate.layer,
+    FetchHttpClient.layer,
+  );
+
 it.live.each([
   { subject: "desktop-bootstrap", extensions: "", framed: false },
   { subject: "desktop-bootstrap", extensions: "", framed: true },
@@ -927,64 +988,7 @@ it.live.each([
   "negotiates compression for $subject sessions (framed=$framed)",
   ({ subject, extensions, framed }) =>
     Effect.gen(function* () {
-      const services = Layer.mergeAll(
-        layerUnusedConfigRpcServices,
-        Layer.mock(ServerBrowser.ServerBrowser)({
-          profileReporter: Effect.succeed(() => Effect.void),
-        }),
-        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
-          authenticateWebSocketUpgrade: () =>
-            Effect.succeed({
-              sessionId: AuthSessionId.make("compression-test"),
-              subject,
-              method: "bearer-access-token",
-              scopes: [],
-            }),
-        }),
-        Layer.mock(SessionStore.SessionStore)({
-          cookieName: "compression-test",
-          legacyCookieName: undefined,
-          recordClientConnection: () => Effect.void,
-          markConnected: () => Effect.void,
-          markDisconnected: () => Effect.void,
-          awaitInvalidation: () => Effect.never,
-        }),
-        Layer.mock(AnalyticsService.AnalyticsService)({
-          recordOwners: () => Effect.void,
-          record: () => Effect.void,
-        }),
-        Layer.succeed(HostedPreviewBrowser, { enabled: false, controller: null }),
-        Layer.mock(UserAuth)({
-          cookieName: "test-user",
-          stateCookieName: "test-state",
-          stateCookiePath: "/",
-          profileRequiredForBrowserSessions: false,
-          getEnvironmentSessionUser: () => Effect.succeed(null),
-        }),
-        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
-          namedProjectsRoot: process.cwd(),
-        }),
-        Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
-        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
-        Layer.mock(UsageLimitSources.UsageLimitSources)({}),
-        Layer.mock(ExternalLauncher.ExternalLauncher)({}),
-        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
-        Layer.mock(DirectEndpoints.DirectEndpoints)({}),
-        Layer.mock(ServerEnvironment.ServerEnvironment)({}),
-        Layer.mock(VcsProcess.VcsProcess)({
-          run: (input) =>
-            Effect.fail(
-              new VcsProcessSpawnError({
-                operation: input.operation,
-                command: input.command,
-                cwd: input.cwd,
-                cause: "No VCS commands in the compression fixture",
-              }),
-            ),
-        }),
-        ProviderInstallationGate.layer,
-        FetchHttpClient.layer,
-      );
+      const services = layerSocketTestServices(subject);
       const context = yield* Layer.build(
         HttpRouter.serve(Ws.layer, { disableListenLog: true }).pipe(
           Layer.provideMerge(
@@ -1021,6 +1025,97 @@ it.live.each([
       );
       assert.equal(socket.extensions, extensions);
     }).pipe(Effect.scoped),
+);
+
+it.live("persists thread locks through the WebSocket route and unlocks after reconnecting", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("socket-lock-test");
+    let locked = false;
+    const services = Layer.mergeAll(
+      layerSocketTestServices("one-time-token"),
+      Layer.mock(ThreadManagement.ThreadManagementService)({
+        getThreadShell: () =>
+          Effect.succeed({ id: threadId, locked } as OrchestrationV2ThreadShell),
+        dispatch: (command) =>
+          Effect.sync(() => {
+            if (command.type === "thread.metadata.update" && command.locked !== undefined) {
+              locked = command.locked;
+            }
+            return { sequence: 1, storedEvents: [] };
+          }),
+      }),
+    );
+    const context = yield* Layer.build(
+      HttpRouter.serve(
+        Ws.layer.pipe(
+          Layer.provide(ThreadLockServiceLive.pipe(Layer.provide(ServerSecretStore.layer))),
+        ),
+        { disableListenLog: true },
+      ).pipe(
+        Layer.provideMerge(
+          NodeHttpServer.layer(NodeHttp.createServer, { host: "127.0.0.1", port: 0 }),
+        ),
+        Layer.provide(services),
+        Layer.provide(layerConfigSources),
+      ),
+    );
+    const server = Context.get(context, HttpServer.HttpServer);
+    const origin = HttpServer.formatAddress(server.address).replace(/^http/, "ws");
+    const connect = Effect.acquireRelease(
+      Effect.promise(
+        () =>
+          new Promise<WebSocket>((resolve, reject) => {
+            const socket = new WebSocket(
+              `${origin}/ws?${ORCHESTRATION_PROTOCOL_QUERY_PARAM}=${ORCHESTRATION_PROTOCOL_VERSION}`,
+            );
+            socket.once("open", () => resolve(socket));
+            socket.once("error", reject);
+          }),
+      ),
+      (socket) => Effect.sync(() => socket.terminate()),
+    );
+    const request = (socket: WebSocket, tag: string, payload: object) =>
+      Effect.promise(
+        () =>
+          new Promise<unknown>((resolve, reject) => {
+            socket.once("message", (data) => resolve(JSON.parse(String(data))));
+            socket.once("error", reject);
+            socket.send(JSON.stringify({ _tag: "Request", id: "lock", tag, payload, headers: [] }));
+          }),
+      );
+    const socket = yield* connect;
+    assert.deepEqual(
+      yield* request(socket, WS_METHODS.threadLock, { threadId, passcode: "correct passcode" }),
+      { _tag: "Exit", requestId: "lock", exit: { _tag: "Success", value: { locked: true } } },
+    );
+    assert.isTrue(locked);
+    socket.close();
+    const reconnected = yield* connect;
+    const wrongPasscode = yield* request(reconnected, WS_METHODS.threadUnlock, {
+      threadId,
+      passcode: "wrong passcode",
+      removeLock: false,
+    });
+    assert.include(JSON.stringify(wrongPasscode), "invalid_passcode");
+    assert.isTrue(locked);
+    assert.deepEqual(
+      yield* request(reconnected, WS_METHODS.threadUnlock, {
+        threadId,
+        passcode: "correct passcode",
+        removeLock: false,
+      }),
+      { _tag: "Exit", requestId: "lock", exit: { _tag: "Success", value: { locked: true } } },
+    );
+    assert.deepEqual(
+      yield* request(reconnected, WS_METHODS.threadUnlock, {
+        threadId,
+        passcode: "correct passcode",
+        removeLock: true,
+      }),
+      { _tag: "Exit", requestId: "lock", exit: { _tag: "Success", value: { locked: false } } },
+    );
+    assert.isFalse(locked);
+  }).pipe(Effect.scoped),
 );
 
 it.effect.each([
